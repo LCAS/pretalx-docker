@@ -226,6 +226,31 @@ uv run pretalx-client submissions delete <code1> <code2> --event myevent
 uv run pretalx-client submissions delete --all --event myevent
 ```
 
+### Reviews (read-only)
+
+```bash
+uv run pretalx-client reviews list [--submission CODE] [--reviewer CODE] [--state STATE ...]
+uv run pretalx-client reviews show 42
+uv run pretalx-client reviews export --output reviews.csv [--format csv|json] [same filters]
+uv run pretalx-client --organiser myorg reviews status [--all-submissions]
+```
+
+All review commands always fetch **all pages**. `list` and `export` give one row
+per review with `id`, `submission`, `title`, `reviewer`, `score` and one column per
+score category (`export` adds the review `text`). `status` gives one row per
+submission (review count, reviewers, mean score, whether it has none) and, when an
+organiser is configured, lists reviewer-team members with no reviews. Reviewer names
+are resolved via the organiser `users list` only when `--organiser` is set; otherwise
+the reviewer code is shown. `--format json` works on all of them.
+
+Reviews are confidential: exports are written with mode 600. pretalx may hide
+reviews from the token's user, so an empty result can mean "none" or "none visible".
+Server-side `--state` filtering needs a recent pretalx; the client falls back to
+client-side filtering if the server rejects it. No write calls are made to review
+endpoints.
+
+Run the tests with `pip install -e '.[dev]' && pytest`.
+
 ### Output format
 
 Add `--format json` to any command for raw JSON output instead of a table (useful
@@ -248,8 +273,8 @@ or dynamic file custom-field flags (e.g. `--pdf-question`).
 
 This client focuses on the core proposal-submission workflow: events, submissions
 (including state transitions, speakers, and resources), speakers, submission-types,
-tracks, tags, and access-codes (the latter four as read-only lookups). It does not
-cover teams, schedules, rooms, reviews, mail templates, speaker-information, feedback,
+tracks, tags, and access-codes (the latter four as read-only lookups), teams/users, and reviews (read-only). It does not
+cover schedules, rooms, mail templates, speaker-information, feedback,
 or custom questions/answers as dedicated commands — for those, use `--extra <file.json>`
 on `submissions create`/`update` to merge arbitrary extra fields into
 the request body.

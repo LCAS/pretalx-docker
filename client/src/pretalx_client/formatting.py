@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from typing import Any, Iterable, Optional
 
@@ -43,3 +45,13 @@ def print_result(data: Any, fmt: str, columns: Optional[Iterable[str]] = None) -
         print_table(data, columns=columns)
     else:
         print_table([data], columns=columns)
+
+
+def rows_to_csv(rows: list[dict], columns: Iterable[str]) -> str:
+    """Render rows as CSV text with a header row."""
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=list(columns), extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({k: _stringify(v) for k, v in row.items()})
+    return buffer.getvalue()

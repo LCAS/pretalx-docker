@@ -281,6 +281,22 @@ class PretalxClient:
             json=data,
         )
 
+    # -- reviews (read-only) -------------------------------------------------
+
+    def list_reviews(
+        self,
+        event: str,
+        params: Optional[dict[str, Any]] = None,
+        all_pages: bool = False,
+    ) -> list[dict]:
+        return self.paginated(
+            f"events/{event}/reviews/", params=params, all_pages=all_pages
+        )
+
+    def get_review(self, event: str, review_id: Any, expand: Optional[str] = None) -> dict:
+        params = {"expand": expand} if expand else None
+        return self.get(f"events/{event}/reviews/{review_id}/", params=params)
+
     # -- submissions ---------------------------------------------------------
 
     def list_submissions(

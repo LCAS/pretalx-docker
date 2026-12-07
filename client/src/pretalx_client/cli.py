@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import mimetypes
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -20,7 +21,8 @@ import typer
 from pretalx_client.client import PretalxClient
 from pretalx_client.config import Config, load_config
 from pretalx_client.exceptions import ConfigError, PretalxAPIError
-from pretalx_client.formatting import print_result
+from pretalx_client import reviews as review_utils
+from pretalx_client.formatting import print_result, rows_to_csv
 
 DEFAULT_CONFIG_TEMPLATE = """# Copy this file to config.toml and fill in your values.
 # The client will automatically use ./config.toml if the default
@@ -67,6 +69,7 @@ tracks_app = typer.Typer(help="Look up tracks.", no_args_is_help=True)
 tags_app = typer.Typer(help="Look up tags.", no_args_is_help=True)
 access_codes_app = typer.Typer(help="Look up access codes.", no_args_is_help=True)
 speakers_app = typer.Typer(help="Manage speakers.", no_args_is_help=True)
+reviews_app = typer.Typer(help="Read reviews (read-only).", no_args_is_help=True)
 submissions_app = typer.Typer(help="Manage submissions (proposals).", no_args_is_help=True)
 resources_app = typer.Typer(help="Manage a submission's attached resources (files/links).", no_args_is_help=True)
 users_app = typer.Typer(help="Batch-provision users (no invitation emails sent).", no_args_is_help=True)
@@ -81,6 +84,7 @@ app.add_typer(tags_app, name="tags")
 app.add_typer(access_codes_app, name="access-codes")
 app.add_typer(speakers_app, name="speakers")
 app.add_typer(submissions_app, name="submissions")
+app.add_typer(reviews_app, name="reviews")
 app.add_typer(users_app, name="users")
 app.add_typer(teams_app, name="teams")
 
@@ -1793,6 +1797,146 @@ def teams_add_member(
     team_id = _resolve_team_reference(state.client, organiser, team)
     result = state.client.add_team_member(organiser, team_id, email=email, name=name, locale=locale)
     print_result(result, state.format)
+
+
+# -- reviews (read-only) ------------------------------------------------
+
+_REVIEW_EXPAND = "scores.category,submission,user"
+_EMPTY_REVIEWS_NOTE = (
+    "Note: no reviews returned. This may mean there are none, or that pretalx "
+    "hides them from this token's user (own submissions, anonymised reviews)."
+)
+
+
+def _fetch_reviews(
+    state: State,
+    submission: Optional[str],
+    reviewer: Optional[str],
+    states: Optional[List[str]],
+) -> list[dict]:
+    """Fetch all pages of reviews. Falls back to client-side state filtering
+    if the server rejects the submission state filter."""
+    event = state.require_event()
+    params: dict[str, Any] = {"expand": _REVIEW_EXPAND}
+    if submission:
+        params["submission"] = submission
+    if reviewer:
+        params["user"] = reviewer
+    if states:
+        params["submission__state"] = list(states)
+    try:
+        return state.client.list_reviews(event, params, all_pages=True)
+    except PretalxAPIError as exc:
+        if not states or exc.status_code != 400:
+            raise
+    params.pop("submission__state")
+    reviews = state.client.list_reviews(event, params, all_pages=True)
+    return review_utils.filter_by_state(reviews, states)
+
+
+def _reviewer_names(state: State) -> dict[str, str]:
+    """Resolve reviewer names via the organiser users list, only if configured."""
+    if not state.config.organiser:
+        return {}
+    users = state.client.list_users(state.config.organiser, all_pages=True)
+    return {u.get("code"): u.get("name") or "" for u in users}
+
+
+@reviews_app.command("list")
+@handle_errors
+def reviews_list(
+    ctx: typer.Context,
+    submission: Optional[str] = typer.Option(None, "--submission", help="Submission code"),
+    reviewer: Optional[str] = typer.Option(None, "--reviewer", help="Reviewer code"),
+    state_: Optional[List[str]] = typer.Option(None, "--state", help="Submission state (repeatable)"),
+):
+    """List reviews (always fetches all pages)."""
+    state: State = ctx.obj
+    reviews = _fetch_reviews(state, submission, reviewer, state_)
+    rows, columns = review_utils.flatten_reviews(reviews, _reviewer_names(state))
+    if not rows:
+        typer.echo(_EMPTY_REVIEWS_NOTE, err=True)
+    print_result(rows, state.format, columns=columns)
+
+
+@reviews_app.command("show")
+@handle_errors
+def reviews_show(ctx: typer.Context, review_id: int):
+    """Show a full review including text and answers."""
+    state: State = ctx.obj
+    event = state.require_event()
+    print_result(state.client.get_review(event, review_id, expand=_REVIEW_EXPAND), "json")
+
+
+@reviews_app.command("export")
+@handle_errors
+def reviews_export(
+    ctx: typer.Context,
+    output: Path = typer.Option(..., "--output", "-O", help="Output file"),
+    format_: Optional[str] = typer.Option(None, "--format", "-f", help="csv or json"),
+    submission: Optional[str] = typer.Option(None, "--submission", help="Submission code"),
+    reviewer: Optional[str] = typer.Option(None, "--reviewer", help="Reviewer code"),
+    state_: Optional[List[str]] = typer.Option(None, "--state", help="Submission state (repeatable)"),
+):
+    """Export all matching reviews (with text) to a CSV or JSON file (mode 600)."""
+    state: State = ctx.obj
+    fmt = format_ or ("json" if state.format == "json" else "csv")
+    if fmt not in ("csv", "json"):
+        raise typer.BadParameter("Format must be 'csv' or 'json'.")
+    reviews = _fetch_reviews(state, submission, reviewer, state_)
+    rows, columns = review_utils.flatten_reviews(
+        reviews, _reviewer_names(state), include_text=True
+    )
+    content = (
+        json.dumps(rows, indent=2, default=str) if fmt == "json" else rows_to_csv(rows, columns)
+    )
+    fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(content)
+    if not rows:
+        typer.echo(_EMPTY_REVIEWS_NOTE)
+    typer.echo(
+        f"Wrote {len(rows)} reviews to {output}. WARNING: this file contains "
+        "confidential review data; handle it accordingly."
+    )
+
+
+@reviews_app.command("status")
+@handle_errors
+def reviews_status(
+    ctx: typer.Context,
+    all_submissions: bool = typer.Option(
+        False,
+        "--all-submissions",
+        help="Include withdrawn, canceled and draft submissions too",
+    ),
+):
+    """Per-submission review counts, plus reviewers with no reviews."""
+    state: State = ctx.obj
+    event = state.require_event()
+    reviews = _fetch_reviews(state, None, None, None)
+    submissions = state.client.list_submissions(event, all_pages=True)
+    if not all_submissions:
+        submissions = [
+            s for s in submissions if s.get("state") not in review_utils.INACTIVE_STATES
+        ]
+    rows = review_utils.aggregate_status(reviews, submissions)
+    if not reviews:
+        typer.echo(_EMPTY_REVIEWS_NOTE, err=True)
+    idle: list[dict] = []
+    if state.config.organiser:
+        organiser = state.config.organiser
+        teams = state.client.list_teams(organiser, all_pages=True)
+        users = state.client.list_users(organiser, all_pages=True)
+        idle = review_utils.reviewers_without_reviews(teams, users, reviews)
+    if state.format == "json":
+        print_result({"submissions": rows, "reviewers_without_reviews": idle}, "json")
+        return
+    print_result(rows, "table")
+    if state.config.organiser:
+        typer.echo("\nReviewers with no reviews:")
+        print_result(idle, "table")
 
 
 if __name__ == "__main__":
